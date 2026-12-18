@@ -13,6 +13,7 @@ python3 test/test_state_safety.py
 python3 test/test_first_run.py
 python3 test/test_rc2_compat.py
 python3 test/test_save_on_switch.py
+python3 test/test_save_preserves_tables.py
 python3 test/test_load_resilience.py
 python3 test/test_window_timeout.py
 python3 test/test_layout_plan.py

@@ -1648,6 +1648,8 @@ def cmd_load(args) -> int:
         # Optional, and off unless the user turned it on. Update the tableau
         # being left from the open windows before anything closes. No prompt:
         # an empty desk is skipped, and a failure here does not block the switch.
+        # A rewrite that fails validation is not written; the message was
+        # already reported and the switch still proceeds.
         if opts.get("save_on_switch") is True:
             leaving = leaving_setup_name(prev, name)
             if leaving:
@@ -1657,7 +1659,7 @@ def cmd_load(args) -> int:
                     remembered = "failed"
                 if remembered == "saved":
                     log(f"remembered {leaving!r} before switching")
-                elif remembered not in ("empty", "missing"):
+                elif remembered not in ("empty", "missing", "invalid"):
                     log(f"could not remember {leaving!r} before switching")
 
         notify(head, "closing the current desk", sticky=True)
@@ -2052,18 +2054,290 @@ def render_setup(name: str, workspaces: list[dict], services: list, icon: str = 
     return "\n".join(lines) + "\n"
 
 
+def _toml_scan_line(line: str, state: dict) -> None:
+    """Track multiline strings and bracket depth across one physical line.
+
+    A `[table]` header is only legal when both depths are zero and the line
+    is not inside a string. Depth is what stops a value such as
+    `services = ["docker"]` from being read as the next table.
+    """
+    i = 0
+    n = len(line)
+    multiline = state["multiline"]
+    square = state["square"]
+    curly = state["curly"]
+    while i < n:
+        if multiline:
+            if multiline == '"""' and line[i] == "\\":
+                i += 2
+                continue
+            if line.startswith(multiline, i):
+                i += len(multiline)
+                multiline = None
+                continue
+            i += 1
+            continue
+        if line.startswith('"""', i) or line.startswith("'''", i):
+            quote = line[i:i + 3]
+            end = line.find(quote, i + 3)
+            if end < 0:
+                multiline = quote
+                break
+            i = end + 3
+            continue
+        ch = line[i]
+        if ch == "#":
+            break
+        if ch == '"':
+            i += 1
+            while i < n:
+                if line[i] == "\\":
+                    i += 2
+                    continue
+                if line[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n and line[i] != "'":
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if ch == "[":
+            square += 1
+        elif ch == "]" and square:
+            square -= 1
+        elif ch == "{":
+            curly += 1
+        elif ch == "}" and curly:
+            curly -= 1
+        i += 1
+    state["multiline"] = multiline
+    state["square"] = square
+    state["curly"] = curly
+
+
+def _split_toml_key(body: str) -> list[str] | None:
+    """Split a table header key on dots that are not inside quotes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if quote:
+            if quote == '"' and ch == "\\" and i + 1 < len(body):
+                buf.append(body[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in "\"'":
+            if buf and "".join(buf).strip():
+                return None
+            quote = ch
+            i += 1
+            continue
+        if ch == ".":
+            part = "".join(buf).strip()
+            if not part:
+                return None
+            parts.append(part)
+            buf = []
+            i += 1
+            continue
+        if ch in "{}=,[]":
+            return None
+        buf.append(ch)
+        i += 1
+    if quote:
+        return None
+    part = "".join(buf).strip()
+    if not part:
+        return None
+    parts.append(part)
+    return parts
+
+
+_HEADER_RE = re.compile(
+    r"""^\s*(?P<open>\[\[|\[)\s*(?P<body>.*?)\s*(?P<close>\]\]|\])\s*(?:#.*)?$"""
+)
+_NAME_RE = re.compile(
+    r"""^\s*name\s*=\s*(?:"((?:\\.|[^"\\])*)"|'([^']*)')\s*(?:#.*)?$"""
+)
+_BASIC_ESCAPES = {
+    "b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\",
+}
+
+
+def _unescape_basic(value: str) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(value):
+        if value[i] == "\\" and i + 1 < len(value):
+            nxt = value[i + 1]
+            mapped = _BASIC_ESCAPES.get(nxt)
+            if mapped is not None:
+                out.append(mapped)
+                i += 2
+                continue
+        out.append(value[i])
+        i += 1
+    return "".join(out)
+
+
+def _parse_header(line: str) -> tuple[str, list[str]] | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    match = _HEADER_RE.match(stripped)
+    if not match:
+        return None
+    opened, closed = match.group("open"), match.group("close")
+    if (opened == "[[") != (closed == "]]"):
+        return None
+    parts = _split_toml_key(match.group("body"))
+    if not parts:
+        return None
+    return ("array" if opened == "[[" else "table"), parts
+
+
+def _is_setup_child(kind: str, parts: list[str]) -> bool:
+    """A subtable of the current [[setups]] element, not the next element."""
+    return len(parts) >= 2 and parts[0] == "setups"
+
+
+def _blank_or_comment(line: str) -> bool:
+    stripped = line.strip()
+    return stripped == "" or stripped.startswith("#")
+
+
+def _setup_name(lines: list[str], start: int, end: int) -> str | None:
+    """The name key in the preamble, before any subtable of this setup."""
+    for line in lines[start + 1:end]:
+        match = _NAME_RE.match(line.rstrip("\r\n"))
+        if not match:
+            continue
+        if match.group(1) is not None:
+            return _unescape_basic(match.group(1))
+        return match.group(2)
+    return None
+
+
+def _setup_regions(lines: list[str]) -> list[tuple[int, int, str | None]]:
+    """Each [[setups]] element as (start, end, name), end exclusive.
+
+    The element runs until the next header that is not one of its own
+    subtables. That stops a rewrite at `[notes]` between setups, and at a
+    top-level table after the last setup, instead of consuming through the
+    next `[[setups]]` or the end of the file. Blank lines and comments that
+    sit after the element's own keys stay outside the region.
+    """
+    state = {"multiline": None, "square": 0, "curly": 0}
+    headers: list[tuple[int, str, list[str]]] = []
+    for index, line in enumerate(lines):
+        if state["multiline"] is None and state["square"] == 0 and state["curly"] == 0:
+            header = _parse_header(line)
+            if header:
+                headers.append((index, header[0], header[1]))
+        _toml_scan_line(line, state)
+
+    regions: list[tuple[int, int, str | None]] = []
+    for position, (start, kind, parts) in enumerate(headers):
+        if kind != "array" or parts != ["setups"]:
+            continue
+        end = len(lines)
+        preamble_end = None
+        for later, later_kind, later_parts in headers[position + 1:]:
+            if _is_setup_child(later_kind, later_parts):
+                if preamble_end is None:
+                    preamble_end = later
+                continue
+            end = later
+            break
+        if preamble_end is None:
+            preamble_end = end
+        while end > start + 1 and _blank_or_comment(lines[end - 1]):
+            end -= 1
+        regions.append((start, end, _setup_name(lines, start, min(preamble_end, end))))
+    return regions
+
+
+def _splice_setup(lines: list[str], start: int, end: int, block: str) -> str:
+    if block and not block.endswith("\n"):
+        block += "\n"
+    suffix = "".join(lines[end:])
+    if suffix and not suffix.startswith("\n"):
+        block += "\n"
+    return "".join(lines[:start]) + block + suffix
+
+
 def replace_setup_block(text: str, name: str, block: str) -> str:
-    """Swap one [[setups]] block in place, leaving every comment around it."""
+    """Swap one [[setups]] block, leaving every other table and comment."""
     lines = text.splitlines(keepends=True)
-    starts = [i for i, l in enumerate(lines) if l.strip() == "[[setups]]"]
-    for i, start in enumerate(starts):
-        end = starts[i + 1] if i + 1 < len(starts) else len(lines)
-        chunk = "".join(lines[start:end])
-        m = re.search(r'^\s*name\s*=\s*"([^"]*)"', chunk, re.M)
-        if m and m.group(1).lower() == name.lower():
-            return "".join(lines[:start]) + block + "\n" + "".join(lines[end:])
+    target = name.casefold()
+    for start, end, found in _setup_regions(lines):
+        if found is not None and found.casefold() == target:
+            return _splice_setup(lines, start, end, block)
     sep = "" if text.endswith("\n\n") or not text.strip() else "\n"
     return text + sep + "\n" + block
+
+
+def rewritten_config_is_valid(original: str, updated: str, setup_name: str) -> bool:
+    """The replacement parses, and every table other than this setup survives.
+
+    The named setup may be added once or replaced in place. Anything else —
+    options, a table between setups, a top-level table after the last
+    setup, and every other setup — has to compare equal after a real parse.
+    """
+    try:
+        before = tomllib.loads(original)
+        after = tomllib.loads(updated)
+    except tomllib.TOMLDecodeError:
+        return False
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return False
+    if _unrelated_document(before, setup_name) != _unrelated_document(after, setup_name):
+        return False
+    before_count = _named_setup_count(before, setup_name)
+    after_count = _named_setup_count(after, setup_name)
+    if before_count == 0:
+        return after_count == 1
+    return after_count == before_count
+
+
+def _setup_items(data: dict) -> list:
+    setups = data.get("setups", [])
+    return setups if isinstance(setups, list) else []
+
+
+def _named_setup_count(data: dict, setup_name: str) -> int:
+    target = setup_name.casefold()
+    return sum(
+        1 for item in _setup_items(data)
+        if isinstance(item, dict) and str(item.get("name", "")).strip().casefold() == target
+    )
+
+
+def _unrelated_document(data: dict, setup_name: str) -> dict:
+    target = setup_name.casefold()
+    unrelated = {key: value for key, value in data.items() if key != "setups"}
+    if not isinstance(data.get("setups", []), list):
+        unrelated["setups"] = data.get("setups")
+        return unrelated
+    unrelated["setups"] = [
+        item for item in _setup_items(data)
+        if not (isinstance(item, dict) and str(item.get("name", "")).strip().casefold() == target)
+    ]
+    return unrelated
 
 
 def config_backup_and_write(text: str) -> None:
@@ -2074,14 +2348,12 @@ def config_backup_and_write(text: str) -> None:
 
 
 def setup_block(text: str, name: str) -> str | None:
+    """The text of one [[setups]] element, without the tables that follow it."""
     lines = text.splitlines(keepends=True)
-    starts = [i for i, line in enumerate(lines) if line.strip() == "[[setups]]"]
-    for i, start in enumerate(starts):
-        end = starts[i + 1] if i + 1 < len(starts) else len(lines)
-        chunk = "".join(lines[start:end])
-        m = re.search(r'^\s*name\s*=\s*(["\'])(.*?)\1', chunk, re.M)
-        if m and m.group(2).casefold() == name.casefold():
-            return chunk
+    target = name.casefold()
+    for start, end, found in _setup_regions(lines):
+        if found is not None and found.casefold() == target:
+            return "".join(lines[start:end])
     return None
 
 
@@ -2175,8 +2447,10 @@ def leaving_setup_name(prev: dict, target: str) -> str | None:
 def store_snapshot(name: str, cfg: dict, *, create: bool) -> tuple[str, int]:
     """Write the open desktop into a setup.
 
-    The status is saved, empty, missing, or unreadable. The count is how
-    many workspaces were written, or 0 when nothing was.
+    The status is saved, empty, missing, unreadable, or invalid. Invalid
+    means the rewrite did not parse, or it dropped a table that is not this
+    setup: the original file is left untouched. The count is how many
+    workspaces were written, or 0 when nothing was.
 
     Services and the icon stay as declared: a desktop does not say which
     background commands belong to it. This does not change which tableau is
@@ -2198,12 +2472,22 @@ def store_snapshot(name: str, cfg: dict, *, create: bool) -> tuple[str, int]:
         if text is None:
             return "unreadable", 0
     else:
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
         text = STARTER_HEADER
+    updated = replace_setup_block(text, canonical, block)
+    if not rewritten_config_is_valid(text, updated, canonical):
+        message = (
+            f"could not save {canonical!r}: rewritten tableau.toml failed "
+            "validation and was left unchanged"
+        )
+        print(message, file=sys.stderr)
+        log(message)
+        return "invalid", 0
     if CONFIG_PATH.exists():
         write_backup(CONFIG_PATH, text)
         prune_backups(CONFIG_PATH)
-    write_text_atomic(CONFIG_PATH, replace_setup_block(text, canonical, block))
+    else:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(CONFIG_PATH, updated)
 
     fp = fingerprint()
     blocks = load_monitor_blocks()
@@ -2245,6 +2529,8 @@ def cmd_save(args) -> int:
         return 1
     if remembered == "unreadable":
         print("configuration file is not a readable user-owned regular file", file=sys.stderr)
+        return 1
+    if remembered == "invalid":
         return 1
     if remembered != "saved":
         print("could not save the current desktop", file=sys.stderr)
